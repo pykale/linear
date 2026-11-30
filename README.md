@@ -43,7 +43,7 @@ The package is part of the [PyKale](https://github.com/pykale/pykale) ecosystem 
 <img src="https://github.com/pykale/linear/raw/main/docs/images/api_map.jpg" width="100%" alt="KaleLinear API map: transformers (embed) and estimators (predict) arranged by common vs. specific learning" />
 </p>
 
-KaleLinear requires Python 3.10 or later. Core dependencies include:
+KaleLinear requires Python 3.11 or later. Core dependencies include:
 
 - [NumPy](http://www.numpy.org/)
 - [SciPy](https://www.scipy.org/)

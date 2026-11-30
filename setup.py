@@ -11,7 +11,7 @@ from setuptools import find_packages, setup
 
 
 # Core dependencies frequently used in the kalelinear API
-install_requires = ["cvxopt", "numpy", "osqp", "pandas<=2.2.2", "scikit-learn>=1.6.0", "scipy", "tensorly"]
+install_requires = ["cvxopt", "numpy", "osqp", "pandas<=2.2.3", "scikit-learn>=1.6.0", "scipy", "tensorly"]
 
 # Dependencies for all examples and tutorials
 example_requires = [
@@ -94,5 +94,5 @@ setup(
         "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
     ],
-    python_requires=">=3.10",
+    python_requires=">=3.11",
 )

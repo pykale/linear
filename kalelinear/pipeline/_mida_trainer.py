@@ -12,10 +12,12 @@ References:
 
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, clone, MetaEstimatorMixin, TransformerMixin
+from sklearn.decomposition import PCA
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.linear_model import LogisticRegression, RidgeClassifier
 from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import MaxAbsScaler, MinMaxScaler, RobustScaler, StandardScaler
 from sklearn.svm import LinearSVC, SVC
 from sklearn.utils._param_validation import HasMethods, Integral, Interval, Real, StrOptions
 from sklearn.utils.metaestimators import available_if
@@ -30,7 +32,7 @@ CLASSIFIERS = {
     "lda": LinearDiscriminantAnalysis(),
     "lr": LogisticRegression(),
     "linear_svm": LinearSVC(),
-    "svm": SVC(),
+    "svm": SVC(kernel="linear"),
     "ridge": RidgeClassifier(),
 }
 
@@ -117,12 +119,12 @@ class _CovariateStep(TransformerMixin, BaseEstimator):
         Xc = np.asarray(Xc, dtype=object)
         return _stack_columns(Z, Xc[:, Xc.shape[1] - self.n_covariates :])
 
-    def fit(self, Xc, y=None):
+    def fit(self, Xc, y=None, **fit_params):
         X, covariates = self._split(Xc)
         if self.consume_covariates:
-            self.inner.fit(X, y, covariates=covariates)
+            self.inner.fit(X, y, covariates=covariates, **fit_params)
         else:
-            self.inner.fit(X, y)
+            self.inner.fit(X, y, **fit_params)
         self.n_features_in_ = np.shape(Xc)[1]
         return self
 
@@ -133,7 +135,7 @@ class _CovariateStep(TransformerMixin, BaseEstimator):
         return self._output(self.inner.transform(X), Xc)
 
     def fit_transform(self, Xc, y=None, **fit_params):
-        return self.fit(Xc, y).transform(Xc)
+        return self.fit(Xc, y, **fit_params).transform(Xc)
 
     @available_if(_inner_has("inverse_transform"))
     def inverse_transform(self, X):
@@ -145,6 +147,38 @@ def _unwrap(step):
     return step.inner if isinstance(step, _CovariateStep) else step
 
 
+def _coef_to_input_space(coef, transformer):
+    """Map linear coefficients on ``transformer`` outputs back to its input features.
+
+    Supports the linear transformers ``StandardScaler``, ``RobustScaler``, ``MaxAbsScaler``, ``MinMaxScaler`` and
+    ``PCA`` (also when whitened), and ``Pipeline`` objects made of them. Raises ``ValueError`` for anything else.
+    """
+    if transformer is None or transformer == "passthrough":
+        return coef
+    if isinstance(transformer, Pipeline):
+        for _, step in reversed(transformer.steps):
+            coef = _coef_to_input_space(coef, step)
+        return coef
+    if isinstance(transformer, (StandardScaler, RobustScaler, MaxAbsScaler)):
+        # x' = (x - center) / scale_
+        return coef if transformer.scale_ is None else coef / transformer.scale_
+    if isinstance(transformer, MinMaxScaler):
+        # x' = x * scale_ + min_
+        return coef * transformer.scale_
+    if isinstance(transformer, PCA):
+        # x' = (x - mean_) @ components_.T, divided by sqrt(explained_variance_) when whitened
+        components = transformer.components_
+        if transformer.whiten:
+            scale = np.sqrt(transformer.explained_variance_)
+            scale[scale < np.finfo(scale.dtype).eps] = np.finfo(scale.dtype).eps
+            components = components / scale[:, None]
+        return coef @ components
+    raise ValueError(
+        f"coef_ cannot be mapped back to the original features through {type(transformer).__name__}. Supported "
+        "transformers: StandardScaler, RobustScaler, MaxAbsScaler, MinMaxScaler, PCA, or a Pipeline of them."
+    )
+
+
 def _search_has(attr):
     def check(self):
         if hasattr(self, "search_"):
@@ -152,6 +186,14 @@ def _search_has(attr):
         return hasattr(self.estimator, attr)
 
     return check
+
+
+def _preprocessing_has_inverse(self):
+    """Whether the steps before the estimator (if any) can be inverted. Unknown before fit, so True then."""
+    if "search_" not in self.__dict__:
+        return True
+    steps = self.search_.best_estimator_.steps[:-1]
+    return all(hasattr(step, "inverse_transform") for _, step in steps)
 
 
 class MIDATrainer(MetaEstimatorMixin, BaseEstimator):
@@ -416,11 +458,18 @@ class MIDATrainer(MetaEstimatorMixin, BaseEstimator):
         check_is_fitted(self)
         return self.search_.transform(self._stack(X, covariates))
 
-    @available_if(_search_has("inverse_transform"))
+    @available_if(_preprocessing_has_inverse)
     def inverse_transform(self, X):
-        """Inverse transform through the pipeline. Requires ``MIDA(fit_inverse_transform=True)``."""
+        """Invert the transformer and MIDA steps (not the estimator).
+
+        Requires ``MIDA(fit_inverse_transform=True)`` and a transformer with ``inverse_transform``. Returns ``X``
+        unchanged when the pipeline has neither step.
+        """
         check_is_fitted(self)
-        return self.search_.inverse_transform(X)
+        pipeline = self.best_pipeline_
+        if len(pipeline.steps) == 1:
+            return X
+        return pipeline[:-1].inverse_transform(X)
 
     def score(self, X, y=None, covariates=None, **params):
         """Score the best pipeline on ``X`` and ``y``."""
@@ -529,10 +578,15 @@ class AutoMIDAClassificationTrainer(MetaEstimatorMixin, ClassifierMixin, BaseEst
     # ------------------------------------------------------------------ fitted attributes
     @property
     def coef_(self):
-        """Coefficients in the original feature space, shape (n_classes, n_features).
+        """Coefficients in the original feature space, shape (n_classes, n_features [+ n_covariate_features]).
 
-        With MIDA the classifier coefficients are mapped back through MIDA's ``orig_coef_``. Only available for
-        linear models (``nonlinear=False`` and no non-linear ``kernel`` in ``best_params_``).
+        The classifier coefficients are mapped back through MIDA's ``orig_coef_`` and then through the
+        ``transformer``, which must be linear (see the supported list below). When MIDA's ``augment`` is ``"pre"`` or
+        ``"post"``, the coefficients of the (encoded) covariates are appended as trailing columns, unchanged.
+
+        Only available for linear models (``nonlinear=False`` and no non-linear ``kernel`` in ``best_params_``) and
+        for the transformers ``StandardScaler``, ``RobustScaler``, ``MaxAbsScaler``, ``MinMaxScaler``, ``PCA`` or a
+        ``Pipeline`` of them; other transformers raise ``ValueError``.
         """
         check_is_fitted(self)
 
@@ -543,16 +597,23 @@ class AutoMIDAClassificationTrainer(MetaEstimatorMixin, ClassifierMixin, BaseEst
                 "coef_ is not available when `nonlinear=True` or found `kernel != 'linear'` in `best_params`."
             )
 
+        transformer = self.best_transformer_ if self.transformer is not None else None
         coef = self.best_classifier_.coef_
         if not self.use_mida:
-            return coef
+            return _coef_to_input_space(coef, transformer)
 
         mida = self.best_mida_
         if mida.augment == "post":
             # Split the coefficients for MIDA features and covariate factors
             mida_clf_coef, factor_coef = np.split(coef, [mida._n_features_out], axis=1)
-            return np.concatenate((mida_clf_coef @ mida.orig_coef_, factor_coef), axis=1)
-        return coef @ mida.orig_coef_
+            coef = np.concatenate((mida_clf_coef @ mida.orig_coef_, factor_coef), axis=1)
+        else:
+            # With augment="pre", MIDA's input (and so orig_coef_) also ends with the covariate factors
+            coef = coef @ mida.orig_coef_
+
+        # The first mida.n_features_in_ columns refer to the transformer outputs; the rest are covariate factors
+        feature_coef, factor_coef = np.split(coef, [mida.n_features_in_], axis=1)
+        return np.concatenate((_coef_to_input_space(feature_coef, transformer), factor_coef), axis=1)
 
     @property
     def cv_results_(self):
@@ -628,19 +689,22 @@ class AutoMIDAClassificationTrainer(MetaEstimatorMixin, ClassifierMixin, BaseEst
             return base, clone(self.param_grid, safe=False)
 
         if self.classifier != "auto":
-            return base, {f"estimator__{k}": v for k, v in CLASSIFIER_PARAMS[self.classifier].items()}
+            return base, self._classifier_grid(self.classifier)
 
         grids = []
         for name, classifier in CLASSIFIERS.items():
             classifier = clone(classifier)
             if hasattr(classifier, "max_iter"):
                 classifier.set_params(max_iter=self.max_iter)
-            grid = {"estimator": [classifier]}
-            grid.update({f"estimator__{k}": v for k, v in CLASSIFIER_PARAMS[name].items()})
-            if self.nonlinear and name == "svm":
-                grid["estimator__kernel"] = ["linear", "rbf"]
-            grids.append(grid)
+            grids.append({"estimator": [classifier], **self._classifier_grid(name)})
         return base, grids
+
+    def _classifier_grid(self, name):
+        """Return the default ``estimator__``-prefixed grid for the classifier ``name``."""
+        grid = {f"estimator__{k}": v for k, v in CLASSIFIER_PARAMS[name].items()}
+        if self.nonlinear and name == "svm":
+            grid["estimator__kernel"] = ["linear", "rbf"]
+        return grid
 
     def _get_mida_grid(self):
         # A custom param_grid is assumed to contain its own MIDA parameters.
@@ -715,6 +779,6 @@ class AutoMIDAClassificationTrainer(MetaEstimatorMixin, ClassifierMixin, BaseEst
         return self.adapt(X, covariates=covariates)
 
     def inverse_transform(self, X):
-        """Inverse transform through the pipeline. Requires ``MIDA(fit_inverse_transform=True)``."""
+        """Invert the transformer and MIDA steps. Requires ``MIDA(fit_inverse_transform=True)``."""
         check_is_fitted(self)
         return self.trainer_.inverse_transform(X)

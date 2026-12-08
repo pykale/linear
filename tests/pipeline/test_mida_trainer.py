@@ -1,9 +1,11 @@
 import numpy as np
 import pytest
 from sklearn.base import clone
+from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold
-from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import MinMaxScaler, PolynomialFeatures, StandardScaler
 
 from kalelinear.pipeline import AutoMIDAClassificationTrainer, MIDATrainer
 from kalelinear.transformer import MIDA
@@ -88,7 +90,7 @@ def test_inverse_transform(data):
         cv=3,
     ).fit(X, y, covariates=d)
     assert trainer.adapt(X, d).shape == (80, 3)
-    assert trainer.best_mida_.inverse_transform(trainer.adapt(X, d)).shape == X.shape
+    assert trainer.inverse_transform(trainer.adapt(X, d)).shape == X.shape
 
 
 @pytest.mark.parametrize("classifier", ["auto", "lr", "ridge"])
@@ -116,3 +118,98 @@ def test_auto_trainer_custom_grid_and_nonlinear_coef(data):
         auto.coef_
     with pytest.raises(ValueError, match="auto"):
         AutoMIDAClassificationTrainer(param_grid={"estimator__C": [1]}).fit(X, y, covariates=d)
+
+
+@pytest.mark.parametrize("classifier", ["svm", "auto"])
+def test_auto_trainer_svm_kernel_grid(classifier):
+    linear = AutoMIDAClassificationTrainer(classifier=classifier)._get_estimator_and_grid()
+    nonlinear = AutoMIDAClassificationTrainer(classifier=classifier, nonlinear=True)._get_estimator_and_grid()
+    if classifier == "svm":
+        assert linear[0].kernel == "linear"
+        assert "estimator__kernel" not in linear[1]
+        assert nonlinear[1]["estimator__kernel"] == ["linear", "rbf"]
+    else:
+        (svm_grid,) = [g for g in linear[1] if type(g["estimator"][0]).__name__ == "SVC"]
+        assert svm_grid["estimator"][0].kernel == "linear"
+        assert "estimator__kernel" not in svm_grid
+        (svm_grid,) = [g for g in nonlinear[1] if type(g["estimator"][0]).__name__ == "SVC"]
+        assert svm_grid["estimator__kernel"] == ["linear", "rbf"]
+
+
+def test_auto_trainer_linear_svm_coef(data):
+    X, y, d = data
+    auto = AutoMIDAClassificationTrainer(
+        classifier="svm", param_grid={"estimator__C": [1], "mida__n_components": [2]}, cv=3
+    ).fit(X, y, covariates=d)
+    assert auto.coef_.shape[1] >= 10
+
+
+def test_trainer_forwards_transformer_fit_params(data):
+    X, y, d = data
+    weights = np.where(np.arange(len(y)) < len(y) // 2, 100.0, 1e-3)
+    trainer = MIDATrainer(LogisticRegression(), {"estimator__C": [1.0]}, transformer=StandardScaler(), cv=3)
+    trainer.fit(X, y, covariates=d, transformer__sample_weight=weights)
+    np.testing.assert_allclose(trainer.best_transformer_.mean_, np.average(X, axis=0, weights=weights))
+
+
+@pytest.mark.parametrize("mode", ["mida", "mida_pre", "mida_post", "no_mida"])
+@pytest.mark.parametrize(
+    "transformer",
+    [None, StandardScaler(), MinMaxScaler(), PCA(4), PCA(4, whiten=True), make_pipeline(StandardScaler(), PCA(4))],
+)
+def test_auto_trainer_coef_in_original_space(data, transformer, mode):
+    use_mida = mode != "no_mida"
+    augment = {"mida_pre": "pre", "mida_post": "post"}.get(mode)
+    X, y, d = data
+    grid = {"estimator__C": [1.0]}
+    if use_mida:
+        grid.update({"mida__n_components": [3], "mida__augment": [augment]})
+    auto = AutoMIDAClassificationTrainer(
+        classifier="lr", param_grid=grid, transformer=transformer, use_mida=use_mida, cv=3
+    ).fit(X, y, covariates=d)
+
+    coef = auto.coef_
+    n_factors = 2 if augment else 0  # one-hot encoded domains a/b
+    assert coef.shape == (1, X.shape[1] + n_factors)
+    # decision_function is linear in X with these coefficients; covariates only add a per-domain offset
+    residual = auto.decision_function(X, covariates=d) - X @ coef[0, : X.shape[1]]
+    for domain in np.unique(d):
+        np.testing.assert_allclose(residual[d == domain], residual[d == domain][0], atol=1e-6)
+
+
+def test_auto_trainer_coef_rejects_unsupported_transformer(data):
+    X, y, d = data
+    auto = AutoMIDAClassificationTrainer(
+        classifier="lr",
+        param_grid={"estimator__C": [1.0], "mida__n_components": [2]},
+        transformer=PolynomialFeatures(2),
+        cv=3,
+    ).fit(X, y, covariates=d)
+    with pytest.raises(ValueError, match="PolynomialFeatures"):
+        auto.coef_
+
+
+@pytest.mark.parametrize("transformer", [None, StandardScaler()])
+@pytest.mark.parametrize("augment", [None, "post"])
+def test_auto_trainer_inverse_transform(data, transformer, augment):
+    X, y, d = data
+    grid = {
+        "estimator__C": [1.0],
+        "mida__n_components": [3],
+        "mida__augment": [augment],
+        "mida__fit_inverse_transform": [True],
+    }
+    auto = AutoMIDAClassificationTrainer(classifier="lr", param_grid=grid, transformer=transformer, cv=3)
+    auto.fit(X, y, covariates=d)
+    # MIDA's inverse is a learned approximation, so only the shape is checked
+    assert auto.inverse_transform(auto.transform(X, covariates=d)).shape == X.shape
+
+
+def test_inverse_transform_without_mida(data):
+    X, y, d = data
+    trainer = MIDATrainer(LogisticRegression(), {"estimator__C": [1.0]}, use_mida=False, cv=3).fit(X, y)
+    assert trainer.inverse_transform(X) is X
+    scaled = MIDATrainer(
+        LogisticRegression(), {"estimator__C": [1.0]}, use_mida=False, transformer=StandardScaler(), cv=3
+    ).fit(X, y)
+    np.testing.assert_allclose(scaled.inverse_transform(scaled.adapt(X)), X)

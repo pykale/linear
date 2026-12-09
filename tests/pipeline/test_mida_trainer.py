@@ -1,13 +1,17 @@
 import numpy as np
 import pytest
-from sklearn.base import clone
+from sklearn.base import BaseEstimator, clone, is_classifier, is_regressor
 from sklearn.decomposition import PCA
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GroupKFold
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import get_scorer
+from sklearn.mixture import GaussianMixture
+from sklearn.model_selection import check_cv, GroupKFold, KFold, StratifiedKFold
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import MinMaxScaler, PolynomialFeatures, StandardScaler
+from sklearn.preprocessing import MinMaxScaler, PolynomialFeatures, StandardScaler, TargetEncoder
 
 from kalelinear.pipeline import AutoMIDAClassificationTrainer, MIDATrainer
+from kalelinear.pipeline._mida_trainer import _CovariateStep, _stack_columns
 from kalelinear.transformer import MIDA
 
 
@@ -177,15 +181,23 @@ def test_auto_trainer_coef_in_original_space(data, transformer, mode):
         np.testing.assert_allclose(residual[d == domain], residual[d == domain][0], atol=1e-6)
 
 
-def test_auto_trainer_coef_rejects_unsupported_transformer(data):
+@pytest.mark.parametrize(
+    "transformer, match",
+    [
+        (PolynomialFeatures(2), "PolynomialFeatures"),
+        (MinMaxScaler(clip=True), "MinMaxScaler with clip=True"),
+        (make_pipeline(StandardScaler(), MinMaxScaler(clip=True)), "MinMaxScaler with clip=True"),
+    ],
+)
+def test_auto_trainer_coef_rejects_unsupported_transformer(data, transformer, match):
     X, y, d = data
     auto = AutoMIDAClassificationTrainer(
         classifier="lr",
         param_grid={"estimator__C": [1.0], "mida__n_components": [2]},
-        transformer=PolynomialFeatures(2),
+        transformer=transformer,
         cv=3,
     ).fit(X, y, covariates=d)
-    with pytest.raises(ValueError, match="PolynomialFeatures"):
+    with pytest.raises(ValueError, match=match):
         auto.coef_
 
 
@@ -213,3 +225,141 @@ def test_inverse_transform_without_mida(data):
         LogisticRegression(), {"estimator__C": [1.0]}, use_mida=False, transformer=StandardScaler(), cv=3
     ).fit(X, y)
     np.testing.assert_allclose(scaled.inverse_transform(scaled.adapt(X)), X)
+
+
+def test_trainer_adapt_without_steps(data):
+    X, y, _ = data
+    trainer = MIDATrainer(LogisticRegression(), {"estimator__C": [1.0]}, use_mida=False, cv=3).fit(X, y)
+    assert trainer.adapt(X) is X
+
+
+def test_trainer_forwards_estimator_methods(data):
+    X, y, d = data
+    trainer = MIDATrainer(
+        LinearDiscriminantAnalysis(), {"estimator__tol": [1e-4], "mida__n_components": [3]}, cv=3
+    ).fit(X, y, covariates=d)
+    log_proba = trainer.predict_log_proba(X, covariates=d)
+    assert log_proba.shape == (80, 2)
+    np.testing.assert_allclose(np.exp(log_proba), trainer.predict_proba(X, covariates=d))
+    assert trainer.decision_function(X, covariates=d).shape == (80,)
+    # LDA's transform projects onto n_classes - 1 discriminant directions
+    assert trainer.transform(X, covariates=d).shape == (80, 1)
+
+
+def test_trainer_score_samples(data):
+    X, _, d = data
+    trainer = MIDATrainer(
+        GaussianMixture(random_state=0), {"estimator__n_components": [1, 2], "mida__n_components": [3]}, cv=3
+    ).fit(X, covariates=d)
+    assert trainer.score_samples(X, covariates=d).shape == (80,)
+
+
+def test_auto_trainer_forwards_search_attributes(data):
+    X, y, d = data
+    auto = AutoMIDAClassificationTrainer(
+        classifier="lr", param_grid={"estimator__C": [0.1, 1.0], "mida__n_components": [2]}, cv=3
+    ).fit(X, y, covariates=d)
+    search = auto.trainer_.search_
+    assert auto.best_score_ == search.best_score_
+    assert auto.best_index_ == search.best_index_
+    assert auto.scorer_ is search.scorer_
+    assert auto.n_splits_ == 3
+    assert auto.refit_time_ == search.refit_time_
+    assert auto.multimetric_ is False
+    np.testing.assert_allclose(auto.predict_log_proba(X, covariates=d), np.log(auto.predict_proba(X, covariates=d)))
+
+
+def test_trainer_predict_without_covariates(data):
+    X, y, d = data
+    trainer = MIDATrainer(LogisticRegression(), {"estimator__C": [1.0], "mida__n_components": [3]}, cv=3)
+    trainer.fit(X, y, covariates=d)
+    # Covariates are only needed at predict time when MIDA augments with them
+    assert trainer.predict(X).shape == (80,)
+    with pytest.raises(AttributeError, match="No transformer was used"):
+        trainer.best_transformer_
+    auto = AutoMIDAClassificationTrainer(classifier="lr", param_grid={"estimator__C": [1.0]}, use_mida=False, cv=3)
+    auto.fit(X, y)
+    with pytest.raises(AttributeError, match="No transformer was used"):
+        auto.best_transformer_
+    with pytest.raises(AttributeError, match="MIDA was not used"):
+        auto.best_mida_
+    assert not hasattr(auto, "best_mida_")
+
+
+def test_auto_trainer_mida_grid_nonlinear():
+    assert AutoMIDAClassificationTrainer(nonlinear=True)._get_mida_grid()["mida__kernel"] == ["linear", "rbf"]
+    assert "mida__kernel" not in AutoMIDAClassificationTrainer()._get_mida_grid()
+
+
+def _target_encoder():
+    """Deterministic TargetEncoder; scikit-learn 1.9 replaced ``random_state`` with a CV splitter in ``cv``."""
+    if TargetEncoder().get_params()["random_state"] == "deprecated":
+        return TargetEncoder(cv=KFold(5, shuffle=True, random_state=0))
+    return TargetEncoder(random_state=0)
+
+
+@pytest.fixture
+def categorical_data(data):
+    _, y, d = data
+    X = np.random.RandomState(1).randint(0, 5, (len(y), 2)).astype(float)
+    return X, y, d
+
+
+def test_covariate_step_uses_inner_fit_transform(categorical_data):
+    X, y, d = categorical_data
+    Xc = _stack_columns(X, d[:, None])
+    Z = _CovariateStep(_target_encoder(), n_covariates=1).fit_transform(Xc, y)
+    # TargetEncoder cross-fits in fit_transform, so the encodings differ from fit().transform()
+    cross_fit = _target_encoder().fit_transform(X, y)
+    assert not np.allclose(cross_fit, _target_encoder().fit(X, y).transform(X))
+    np.testing.assert_allclose(Z[:, :2].astype(float), cross_fit)
+    assert (Z[:, 2] == d).all()
+
+
+class _FitTransformOnly(BaseEstimator):
+    """Transformer with fit and transform but no fit_transform (no TransformerMixin)."""
+
+    def fit(self, X, y=None):
+        self.n_features_in_ = X.shape[1]
+        return self
+
+    def transform(self, X):
+        return 2 * X
+
+
+def test_covariate_step_fit_transform_fallback(categorical_data):
+    X, y, d = categorical_data
+    Xc = _stack_columns(X, d[:, None])
+    step = _CovariateStep(_FitTransformOnly(), n_covariates=1)
+    Z = step.fit_transform(Xc, y)
+    np.testing.assert_allclose(Z[:, :2].astype(float), 2 * X)
+    assert (Z[:, 2] == d).all()
+    assert step.n_features_in_ == 3
+
+
+def test_trainer_with_target_encoder(categorical_data):
+    X, y, d = categorical_data
+    trainer = MIDATrainer(
+        LogisticRegression(),
+        {"estimator__C": [1.0], "mida__n_components": [2]},
+        transformer=_target_encoder(),
+        cv=3,
+    ).fit(X, y, covariates=d)
+    assert trainer.predict(X, covariates=d).shape == (80,)
+    assert isinstance(trainer.best_transformer_, TargetEncoder)
+
+
+@pytest.mark.parametrize("use_mida", [True, False])
+def test_trainer_forwards_estimator_type(data, use_mida):
+    X, y, d = data
+    classifier = MIDATrainer(LogisticRegression(), {"estimator__C": [1.0]}, use_mida=use_mida, cv=3)
+    regressor = MIDATrainer(Ridge(), {"estimator__alpha": [1.0]}, use_mida=use_mida, cv=3)
+    assert is_classifier(classifier) and not is_regressor(classifier)
+    assert is_regressor(regressor) and not is_classifier(regressor)
+    # Outer cross-validation is stratified for classifiers
+    assert isinstance(check_cv(5, y, classifier=is_classifier(classifier)), StratifiedKFold)
+
+    classifier.fit(X, y, covariates=d if use_mida else None)
+    assert is_classifier(classifier)
+    # Scorers cannot pass covariates; MIDA without augment predicts without them
+    assert 0 <= get_scorer("roc_auc")(classifier, X, y) <= 1

@@ -19,6 +19,7 @@ from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import MaxAbsScaler, MinMaxScaler, RobustScaler, StandardScaler
 from sklearn.svm import LinearSVC, SVC
+from sklearn.utils import get_tags
 from sklearn.utils._param_validation import HasMethods, Integral, Interval, Real, StrOptions
 from sklearn.utils.metaestimators import available_if
 from sklearn.utils.validation import check_is_fitted
@@ -135,7 +136,17 @@ class _CovariateStep(TransformerMixin, BaseEstimator):
         return self._output(self.inner.transform(X), Xc)
 
     def fit_transform(self, Xc, y=None, **fit_params):
-        return self.fit(Xc, y, **fit_params).transform(Xc)
+        # Use the inner fit_transform when there is one: it can differ from fit().transform(), e.g. TargetEncoder
+        # cross-fits its training encodings to avoid target leakage.
+        if not hasattr(self.inner, "fit_transform"):
+            return self.fit(Xc, y, **fit_params).transform(Xc)
+        X, covariates = self._split(Xc)
+        if self.consume_covariates:
+            Z = self.inner.fit_transform(X, y, covariates=covariates, **fit_params)
+        else:
+            Z = self.inner.fit_transform(X, y, **fit_params)
+        self.n_features_in_ = np.shape(Xc)[1]
+        return Z if self.consume_covariates else self._output(Z, Xc)
 
     @available_if(_inner_has("inverse_transform"))
     def inverse_transform(self, X):
@@ -150,8 +161,9 @@ def _unwrap(step):
 def _coef_to_input_space(coef, transformer):
     """Map linear coefficients on ``transformer`` outputs back to its input features.
 
-    Supports the linear transformers ``StandardScaler``, ``RobustScaler``, ``MaxAbsScaler``, ``MinMaxScaler`` and
-    ``PCA`` (also when whitened), and ``Pipeline`` objects made of them. Raises ``ValueError`` for anything else.
+    Supports the linear transformers ``StandardScaler``, ``RobustScaler``, ``MaxAbsScaler``, ``MinMaxScaler`` (with
+    ``clip=False``) and ``PCA`` (also when whitened), and ``Pipeline`` objects made of them. Raises ``ValueError`` for
+    anything else.
     """
     if transformer is None or transformer == "passthrough":
         return coef
@@ -163,6 +175,12 @@ def _coef_to_input_space(coef, transformer):
         # x' = (x - center) / scale_
         return coef if transformer.scale_ is None else coef / transformer.scale_
     if isinstance(transformer, MinMaxScaler):
+        if transformer.clip:
+            # Clipping makes the scaler nonlinear outside the fitted range
+            raise ValueError(
+                "coef_ cannot be mapped back to the original features through MinMaxScaler with clip=True. "
+                "Use clip=False or another supported transformer."
+            )
         # x' = x * scale_ + min_
         return coef * transformer.scale_
     if isinstance(transformer, PCA):
@@ -175,7 +193,7 @@ def _coef_to_input_space(coef, transformer):
         return coef @ components
     raise ValueError(
         f"coef_ cannot be mapped back to the original features through {type(transformer).__name__}. Supported "
-        "transformers: StandardScaler, RobustScaler, MaxAbsScaler, MinMaxScaler, PCA, or a Pipeline of them."
+        "transformers: StandardScaler, RobustScaler, MaxAbsScaler, MinMaxScaler (clip=False), PCA, or a Pipeline of them."
     )
 
 
@@ -307,6 +325,17 @@ class MIDATrainer(MetaEstimatorMixin, BaseEstimator):
         self.error_score = error_score
         self.return_train_score = return_train_score
 
+    def __sklearn_tags__(self):
+        # Take the estimator type (classifier/regressor) from the wrapped estimator, as GridSearchCV does, so that
+        # is_classifier, stratified outer CV and classification scorers treat the trainer like its estimator.
+        tags = super().__sklearn_tags__()
+        estimator_tags = get_tags(self.estimator)
+        tags.estimator_type = estimator_tags.estimator_type
+        tags.classifier_tags = estimator_tags.classifier_tags
+        tags.regressor_tags = estimator_tags.regressor_tags
+        tags.target_tags.required = estimator_tags.target_tags.required
+        return tags
+
     # ------------------------------------------------------------------ fitted attributes
     @property
     def best_pipeline_(self):
@@ -338,6 +367,11 @@ class MIDATrainer(MetaEstimatorMixin, BaseEstimator):
         # Forward the remaining fitted search attributes (cv_results_, best_params_, ...).
         if name in _FORWARDED and "search_" in self.__dict__:
             return getattr(self.__dict__["search_"], name)
+        # Python falls back to __getattr__ when a property raises AttributeError. Call the property again so that
+        # its own message (e.g. "No transformer was used.") reaches the caller instead of the generic one below.
+        prop = getattr(type(self), name, None)
+        if isinstance(prop, property):
+            return prop.fget(self)
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     # ------------------------------------------------------------------ fitting
@@ -585,8 +619,8 @@ class AutoMIDAClassificationTrainer(MetaEstimatorMixin, ClassifierMixin, BaseEst
         ``"post"``, the coefficients of the (encoded) covariates are appended as trailing columns, unchanged.
 
         Only available for linear models (``nonlinear=False`` and no non-linear ``kernel`` in ``best_params_``) and
-        for the transformers ``StandardScaler``, ``RobustScaler``, ``MaxAbsScaler``, ``MinMaxScaler``, ``PCA`` or a
-        ``Pipeline`` of them; other transformers raise ``ValueError``.
+        for the transformers ``StandardScaler``, ``RobustScaler``, ``MaxAbsScaler``, ``MinMaxScaler`` (with
+        ``clip=False``), ``PCA`` or a ``Pipeline`` of them; other transformers raise ``ValueError``.
         """
         check_is_fitted(self)
 

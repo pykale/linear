@@ -329,7 +329,10 @@ class MIDATrainer(MetaEstimatorMixin, BaseEstimator):
         # Take the estimator type (classifier/regressor) from the wrapped estimator, as GridSearchCV does, so that
         # is_classifier, stratified outer CV and classification scorers treat the trainer like its estimator.
         tags = super().__sklearn_tags__()
-        estimator_tags = get_tags(self.estimator)
+        estimator = self.estimator
+        if "search_" in self.__dict__ and hasattr(self.search_, "best_estimator_"):
+            estimator = self.search_.best_estimator_.named_steps["estimator"]
+        estimator_tags = get_tags(estimator)
         tags.estimator_type = estimator_tags.estimator_type
         tags.classifier_tags = estimator_tags.classifier_tags
         tags.regressor_tags = estimator_tags.regressor_tags

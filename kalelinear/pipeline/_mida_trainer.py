@@ -635,7 +635,8 @@ class AutoMIDAClassificationTrainer(MetaEstimatorMixin, ClassifierMixin, BaseEst
             )
 
         transformer = self.best_transformer_ if self.transformer is not None else None
-        coef = self.best_classifier_.coef_
+        # Binary RidgeClassifier (recent scikit-learn) stores 1D coef_; use (1, n_features) like the other classifiers
+        coef = np.atleast_2d(self.best_classifier_.coef_)
         if not self.use_mida:
             return _coef_to_input_space(coef, transformer)
 

@@ -156,20 +156,22 @@ def test_trainer_forwards_transformer_fit_params(data):
     np.testing.assert_allclose(trainer.best_transformer_.mean_, np.average(X, axis=0, weights=weights))
 
 
+@pytest.mark.parametrize("classifier", ["lr", "ridge"])
 @pytest.mark.parametrize("mode", ["mida", "mida_pre", "mida_post", "no_mida"])
 @pytest.mark.parametrize(
     "transformer",
     [None, StandardScaler(), MinMaxScaler(), PCA(4), PCA(4, whiten=True), make_pipeline(StandardScaler(), PCA(4))],
 )
-def test_auto_trainer_coef_in_original_space(data, transformer, mode):
+def test_auto_trainer_coef_in_original_space(data, transformer, mode, classifier):
     use_mida = mode != "no_mida"
     augment = {"mida_pre": "pre", "mida_post": "post"}.get(mode)
     X, y, d = data
-    grid = {"estimator__C": [1.0]}
+    # Binary RidgeClassifier stores a 1D coef_, unlike LogisticRegression
+    grid = {"estimator__alpha" if classifier == "ridge" else "estimator__C": [1.0]}
     if use_mida:
         grid.update({"mida__n_components": [3], "mida__augment": [augment]})
     auto = AutoMIDAClassificationTrainer(
-        classifier="lr", param_grid=grid, transformer=transformer, use_mida=use_mida, cv=3
+        classifier=classifier, param_grid=grid, transformer=transformer, use_mida=use_mida, cv=3
     ).fit(X, y, covariates=d)
 
     coef = auto.coef_

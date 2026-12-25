@@ -102,8 +102,14 @@ def _eigendecompose(
     tol=0,
     iterated_power="auto",
     eigenvalue_order="descending",
+    max_negative_eigenvalues=0,
 ):
-    """Compute eigenpairs for a kernel matrix or a generalized eigenproblem."""
+    """Compute eigenpairs for a kernel matrix or a generalized eigenproblem.
+
+    ``max_negative_eigenvalues`` is an upper bound on the number of negative
+    eigenvalues of the problem. It is only used by the randomized solver, which
+    ranks eigenpairs by magnitude rather than by signed value.
+    """
     a, b = _get_eigenproblem_matrices(eigenproblem)
 
     # Generalized eigenproblems require a positive-definite ``b``. Constraint
@@ -137,13 +143,18 @@ def _eigendecompose(
         if b is not None:
             a = la.inv(b) @ a
 
-        return _randomized_eigsh(
+        # Large negative eigenvalues can displace the leading positive ones when
+        # ranking by magnitude. Request enough extra pairs to cover all of them,
+        # then keep the largest signed eigenvalues.
+        eigenvalues, eigenvectors = _randomized_eigsh(
             a,
-            n_components=n_components,
+            n_components=min(_num_features(a), n_components + max_negative_eigenvalues),
             n_iter=iterated_power,
             random_state=random_state,
             selection="module",
         )
+        eigenvalues, eigenvectors = _sort_eigencomponents(eigenvalues, eigenvectors)
+        return eigenvalues[:n_components], eigenvectors[:, :n_components]
 
     if eigenvalue_order == "descending":
         index = (_num_features(a) - n_components, _num_features(a) - 1)
@@ -330,7 +341,10 @@ class BaseKernelDomainTransformer(ClassNamePrefixFeaturesOutMixin, TransformerMi
 
     @property
     def _n_features_out(self):
-        return self.eigenvalues_.shape[0]
+        n_features_out = self.eigenvalues_.shape[0]
+        if self.augment == "post":
+            n_features_out += self.covariates_fit_.shape[1]
+        return n_features_out
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -452,10 +466,12 @@ class BaseKernelDomainTransformer(ClassNamePrefixFeaturesOutMixin, TransformerMi
         if has_unlabeled:
             y_no_unlabeled = y[y != unlabeled_value]
 
-        if y_no_unlabeled.size > 0:
-            y_type = type_of_target(y_no_unlabeled)
-            if y_type not in ["binary", "multiclass"]:
-                raise ValueError(f"y should be a 'binary' or 'multiclass' target. Got '{y_type}' instead.")
+        if y_no_unlabeled.size == 0:
+            return y, np.zeros((n_samples, 1), dtype=x_dtype), None
+
+        y_type = type_of_target(y_no_unlabeled)
+        if y_type not in ["binary", "multiclass"]:
+            raise ValueError(f"y should be a 'binary' or 'multiclass' target. Got '{y_type}' instead.")
 
         drop = [unlabeled_value] if has_unlabeled else None
         one_hot_encoder = OneHotEncoder(sparse_output=False, drop=drop)
@@ -467,8 +483,9 @@ class BaseKernelDomainTransformer(ClassNamePrefixFeaturesOutMixin, TransformerMi
 
         return y, y_encoded, classes
 
-    def _prepare_fit_context(self, X, y=None, covariates=None, **fit_params):
-        y_fit, y_encoded, classes = self._encode_y_for_fit(y, _num_samples(X), X.dtype)
+    def _prepare_fit_context(self, X, y=None, covariates=None, unlabeled_value=None, **fit_params):
+        # Rows labeled ``unlabeled_value`` are encoded as all zeros, so they do not form a class of their own.
+        y_fit, y_encoded, classes = self._encode_y_for_fit(y, _num_samples(X), X.dtype, unlabeled_value=unlabeled_value)
         return KernelFitContext(
             X_input=X,
             X_fit=X,
@@ -491,7 +508,11 @@ class BaseKernelDomainTransformer(ClassNamePrefixFeaturesOutMixin, TransformerMi
     def _get_eigenvalue_order(self):
         return "descending"
 
-    def _fit_transform_in_place(self, eigenproblem):
+    def _get_max_negative_eigenvalues(self, context):
+        """Return an upper bound on the number of negative eigenvalues."""
+        return 0
+
+    def _fit_transform_in_place(self, eigenproblem, max_negative_eigenvalues=0):
         eigenvalues, eigenvectors = _eigendecompose(
             eigenproblem,
             self.n_components,
@@ -501,6 +522,7 @@ class BaseKernelDomainTransformer(ClassNamePrefixFeaturesOutMixin, TransformerMi
             tol=self.tol,
             iterated_power=self.iterated_power,
             eigenvalue_order=self._get_eigenvalue_order(),
+            max_negative_eigenvalues=max_negative_eigenvalues,
         )
 
         eigenvalues, eigenvectors = _postprocess_eigencomponents(
@@ -571,7 +593,7 @@ class BaseKernelDomainTransformer(ClassNamePrefixFeaturesOutMixin, TransformerMi
         X_fit_kernel_matrix = self._centerer.fit_transform(X_fit_kernel_matrix)
 
         eigenproblem = self._make_eigenproblem(X_fit_kernel_matrix, context)
-        self._fit_transform_in_place(eigenproblem)
+        self._fit_transform_in_place(eigenproblem, self._get_max_negative_eigenvalues(context))
 
         if self.fit_inverse_transform:
             X_transformed = self.transform(context.X_input, covariates=context.covariates_input)

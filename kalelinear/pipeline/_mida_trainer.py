@@ -643,8 +643,9 @@ class AutoMIDAClassificationTrainer(MetaEstimatorMixin, ClassifierMixin, BaseEst
         mida = self.best_mida_
         if mida.augment == "post":
             # Split the coefficients for MIDA features and covariate factors
-            mida_clf_coef, factor_coef = np.split(coef, [mida._n_features_out], axis=1)
-            coef = np.concatenate((mida_clf_coef @ mida.orig_coef_, factor_coef), axis=1)
+            orig_coef = mida.orig_coef_
+            mida_clf_coef, factor_coef = np.split(coef, [orig_coef.shape[0]], axis=1)
+            coef = np.concatenate((mida_clf_coef @ orig_coef, factor_coef), axis=1)
         else:
             # With augment="pre", MIDA's input (and so orig_coef_) also ends with the covariate factors
             coef = coef @ mida.orig_coef_

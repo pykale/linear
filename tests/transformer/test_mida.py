@@ -207,3 +207,79 @@ def test_mida_scale_components(sample_data, scale_components):
     # the behavior expected is the zero eigenvalues component is masked, not indexed
     assert mida._n_features_out == N_COMP_CONSTANT, f"Expected {N_COMP_CONSTANT} components, got {mida._n_features_out}"
     assert z.shape[1] == mida._n_features_out, f"Expected {X.shape[1]} features, got {mida._n_features_out}"
+
+
+@pytest.fixture(scope="module")
+def two_domain_data():
+    # Domain shift along feature 0, class separation along feature 1
+    rng = np.random.RandomState(0)
+    n_per_domain = 60
+    y = np.tile(np.arange(3), 2 * n_per_domain // 3)
+    domains = np.repeat([0, 1], n_per_domain)
+    X = rng.randn(2 * n_per_domain, 12)
+    X[:, 0] += 6 * domains
+    X[:, 1] += 2 * y
+
+    return X, y, domains, np.eye(2)[domains]
+
+
+def _reference_eigenvalues(X, covariates, y_encoded, n_components, eta=1.0):
+    """Solve the MIDA eigenproblem (mu=1, linear kernels) directly."""
+    h = np.eye(len(X)) - 1 / len(X)
+    k_x = h @ X @ X.T @ h
+    inner = h + eta * h @ y_encoded @ y_encoded.T @ h - h @ covariates @ covariates.T @ h
+    return np.linalg.eigvalsh(k_x @ inner @ k_x)[::-1][:n_components]
+
+
+def _max_domain_correlation(z, domains):
+    return max(abs(np.corrcoef(component, domains)[0, 1]) for component in z.T)
+
+
+@pytest.mark.parametrize("eigen_solver", ["dense", "arpack", "randomized"])
+def test_mida_removes_domain_direction(two_domain_data, eigen_solver):
+    X, _, domains, covariates = two_domain_data
+
+    mida = MIDA(n_components=4, eigen_solver=eigen_solver, random_state=0)
+    z = mida.fit_transform(X, covariates=covariates)
+
+    assert _max_domain_correlation(X, domains) > 0.9
+    assert _max_domain_correlation(z, domains) < 0.05
+    expected = _reference_eigenvalues(X, covariates, np.zeros((len(X), 1)), 4)
+    testing.assert_allclose(mida.eigenvalues_, expected, rtol=1e-4)
+
+
+@pytest.mark.parametrize("as_string", [False, True])
+def test_mida_unlabeled_value(two_domain_data, as_string):
+    X, y, domains, covariates = two_domain_data
+    y_encoded = np.eye(3)[y]
+    y_encoded[domains == 1] = 0
+
+    labels, unlabeled_value = (y.astype(str), "unknown") if as_string else (y, -1)
+    y_partial = np.where(domains == 1, unlabeled_value, labels)
+
+    mida = MIDA(n_components=4, eta=3, eigen_solver="dense")
+    z = mida.fit_transform(X, y_partial, covariates=covariates, unlabeled_value=unlabeled_value)
+
+    testing.assert_array_equal(mida.classes_, np.unique(labels))
+    testing.assert_allclose(mida.eigenvalues_, _reference_eigenvalues(X, covariates, y_encoded, 4, eta=3))
+    assert _max_domain_correlation(z, domains) < 0.1
+
+
+def test_mida_all_unlabeled_matches_no_labels(two_domain_data):
+    X, _, _, covariates = two_domain_data
+
+    unlabeled = MIDA(n_components=4).fit(X, np.full(len(X), -1), covariates=covariates, unlabeled_value=-1)
+    no_labels = MIDA(n_components=4).fit(X, covariates=covariates)
+
+    assert not hasattr(unlabeled, "classes_")
+    testing.assert_allclose(unlabeled.eigenvalues_, no_labels.eigenvalues_)
+
+
+@pytest.mark.parametrize("augment", ["pre", "post", None])
+def test_mida_feature_names_match_output(two_domain_data, augment):
+    X, _, _, covariates = two_domain_data
+
+    mida = MIDA(n_components=4, augment=augment).fit(X, covariates=covariates)
+    z = mida.transform(X, covariates=covariates)
+
+    assert len(mida.get_feature_names_out()) == z.shape[1]

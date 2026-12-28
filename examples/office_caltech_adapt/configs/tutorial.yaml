@@ -1,0 +1,8 @@
+DATASET:
+  TARGETS: ["webcam"]
+MODEL:
+  # BDA and the SVM-based adaptation methods are left out, and fewer rounds are used, to keep the tutorial short
+  METHODS: ["Source LR", "TCA", "JDA", "CORAL", "GFK", "MIDA", "ARRLS", "CoIRLS"]
+  PSEUDO_LABEL_ROUNDS: 2
+OUTPUT:
+  OUT_DIR: "./outputs/tutorial"

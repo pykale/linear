@@ -1,0 +1,4 @@
+FEATURES:
+  NETWORK: "resnet50"
+OUTPUT:
+  OUT_DIR: "./outputs/resnet50"

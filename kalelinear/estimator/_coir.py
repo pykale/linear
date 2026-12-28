@@ -132,13 +132,13 @@ class CoIRSVM(BaseDomainAdaptationEstimator):
         if self.mu != 0:
             lap_mat = lap_norm(X, n_neighbors=self.k_neighbors, metric=self.manifold_metric, mode=self.knn_mode)
             Q_ += np.dot(
-                self.lambda_ / np.square(n - 1) * covariate_hsic_matrix + self.mu / np.square(n) * lap_mat,
+                self.lambda_ * covariate_hsic_matrix + self.mu / np.square(n) * lap_mat,
                 x_kernel_matrix,
             )
         else:
-            Q_ += self.lambda_ * np.dot(covariate_hsic_matrix, x_kernel_matrix) / np.square(n - 1)
+            Q_ += self.lambda_ * np.dot(covariate_hsic_matrix, x_kernel_matrix)
 
-        self.coef_, self.support_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
+        self.coef_, self.support_, self.intercept_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
 
         # if self._lb.y_type_ == 'binary':
         #     self.coef_, self.support_ = self._semi_binary_dual(K, y_, Q_,
@@ -183,8 +183,7 @@ class CoIRSVM(BaseDomainAdaptationEstimator):
         """
         x_np = to_numpy(X)
         x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
-        scores = np.dot(x_kernel_matrix, self.coef_)
-        return scores  # +self.intercept_
+        return np.dot(x_kernel_matrix, self.coef_) + self.intercept_
 
     def predict(self, X):
         """Perform classification on samples in X.
@@ -241,6 +240,8 @@ class CoIRLS(BaseDomainAdaptationEstimator):
     ):
         """Covariate Independence Regularised Least Square
 
+        A constant feature is appended to the input data, so the decision function has a bias term.
+
         Parameters
         ----------
         sigma_ : float, optional
@@ -284,6 +285,11 @@ class CoIRLS(BaseDomainAdaptationEstimator):
         self._lb = LabelBinarizer(pos_label=1, neg_label=-1)
         self.kwargs = kwargs
 
+    @staticmethod
+    def _add_bias(X):
+        X = to_numpy(X)
+        return np.hstack((X, np.ones((X.shape[0], 1))))
+
     def fit(self, X, y, covariates=None):
         """Fit the model according to the given training data.
 
@@ -301,8 +307,9 @@ class CoIRLS(BaseDomainAdaptationEstimator):
         self
             [description]
         """
-        X, y, covariates, x_kernel_matrix, unit_matrix, _, n = self._prepare_kernel_fit_data(
-            X, y, covariates, kernel=self.kernel, **self.kwargs
+        X = to_numpy(X)
+        _, y, covariates, x_kernel_matrix, unit_matrix, _, n = self._prepare_kernel_fit_data(
+            self._add_bias(X), y, covariates, kernel=self.kernel, **self.kwargs
         )
         covariates = _fit_model_covariates(self, covariates, n)
         # X, D = cat_data(Xl, Dl, Xu, Du)
@@ -318,12 +325,12 @@ class CoIRLS(BaseDomainAdaptationEstimator):
         if self.mu != 0:
             lap_mat = lap_norm(X, n_neighbors=self.k, mode=self.knn_mode, metric=self.manifold_metric)
             Q_ = self.sigma_ * unit_matrix + np.dot(
-                J + self.lambda_ / np.square(n - 1) * covariate_hsic_matrix + self.mu / np.square(n) * lap_mat,
+                J + self.lambda_ * covariate_hsic_matrix + self.mu / np.square(n) * lap_mat,
                 x_kernel_matrix,
             )
         else:
             Q_ = self.sigma_ * unit_matrix + np.dot(
-                J + self.lambda_ / np.square(n - 1) * covariate_hsic_matrix,
+                J + self.lambda_ * covariate_hsic_matrix,
                 x_kernel_matrix,
             )
 
@@ -349,10 +356,10 @@ class CoIRLS(BaseDomainAdaptationEstimator):
             decision scores, shape (n_samples,) for binary classification,
             (n_samples, n_classes) for multi-class cases
         """
-        x_np = to_numpy(X)
-        x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
-        scores = np.dot(x_kernel_matrix, self.coef_)
-        return scores  # +self.intercept_
+        x_kernel_matrix = pairwise_kernels(
+            self._add_bias(X), self._add_bias(self.X), metric=self.kernel, filter_params=True, **self.kwargs
+        )
+        return np.dot(x_kernel_matrix, self.coef_)
 
     def predict(self, X):
         """Perform classification on samples in X.

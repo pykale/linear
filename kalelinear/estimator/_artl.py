@@ -56,7 +56,10 @@ def _init_artl(estimator, Xs, ys, X_target=None, y_target=None, **kwargs):
         X = np.concatenate([Xs, X_target], axis=0)
         ns = Xs.shape[0]
         nt = X_target.shape[0]
-        M = mmd_coef(ns, nt, ys, y_target, kind="joint")
+        # Class-conditional alignment needs target labels. Without them, only the marginal distributions are aligned.
+        M = mmd_coef(ns, nt, ys, y_target, kind="marginal" if y_target is None else "joint")
+        # The coefficients shrink with the number of samples. Normalize them so that the effect of ``lambda_`` does not.
+        M = M / np.linalg.norm(M)
     else:
         X = Xs.copy()
         M = np.zeros((X.shape[0], X.shape[0]))
@@ -122,7 +125,8 @@ class ARSVM(BaseDomainAdaptationEstimator):
         kernel : str, optional
             'rbf' | 'linear' | 'poly' , by default 'linear'
         lambda_ : float, optional
-            MMD regulisation param, by default 1.0
+            MMD regulisation param, by default 1.0. The MMD coefficient matrix is
+            normalized to unit Frobenius norm.
         gamma_ : float, optional
             manifold regulisation param, by default 0.0
         k_neighbors : int, optional
@@ -196,7 +200,7 @@ class ARSVM(BaseDomainAdaptationEstimator):
         else:
             Q_ = unit_matrix + multi_dot([(self.lambda_ * M), x_kernel_matrix])
 
-        self.coef_, self.support_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
+        self.coef_, self.support_, self.intercept_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
         # if self._lb.y_type_ == 'binary':
         #     self.support_vectors_ = X[:nl, :][self.support_]
         #     self.n_support_ = self.support_vectors_.shape[0]
@@ -231,8 +235,7 @@ class ARSVM(BaseDomainAdaptationEstimator):
         # x_fit = self.X
         x_np = to_numpy(X)
         x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
-        scores = np.dot(x_kernel_matrix, self.coef_)
-        return scores  # +self.intercept_
+        return np.dot(x_kernel_matrix, self.coef_) + self.intercept_
 
     def predict(self, X):
         """Perform classification on samples in X.
@@ -293,7 +296,8 @@ class ARRLS(BaseDomainAdaptationEstimator):
         kernel : str, optional
             'rbf' | 'linear' | 'poly', by default 'linear'
         lambda_ : float, optional
-            MMD regularisation param, by default 1.0
+            MMD regularisation param, by default 1.0. The MMD coefficient matrix is
+            normalized to unit Frobenius norm.
         gamma_ : float, optional
             manifold regularisation param, by default 0.0
         sigma_ : float, optional

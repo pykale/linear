@@ -150,6 +150,28 @@ class BaseKaleEstimator(BaseEstimator, ClassifierMixin):
         y_[: y.shape[0]] = y
         return np.linalg.solve(Q, y_)
 
+    @staticmethod
+    def _labeled_loss_matrix(n_samples, n_labeled, fit_intercept=False):
+        """Return ``J`` such that the squared loss on the labeled samples is ``(y - f).T @ J @ (y - f)``.
+
+        With an intercept, ``J`` also subtracts the mean over the labeled samples, which eliminates the intercept.
+        """
+        J = np.zeros((n_samples, n_samples))
+        J[:n_labeled, :n_labeled] = np.eye(n_labeled)
+        if fit_intercept:
+            J[:n_labeled, :n_labeled] -= 1 / n_labeled
+        return J
+
+    @classmethod
+    def _fit_semi_ls(cls, Q, x_kernel_matrix, y, fit_intercept=False):
+        """Return the coefficients and the intercept, where ``Q`` is built with ``_labeled_loss_matrix``."""
+        if not fit_intercept:
+            return cls._solve_semi_ls(Q, y), 0.0
+        coef_ = cls._solve_semi_ls(Q, y - y.mean(axis=0))
+        # The intercept is not penalized, so the residuals of the labeled samples have zero mean
+        intercept_ = (y - x_kernel_matrix[: y.shape[0]] @ coef_).mean(axis=0)
+        return coef_, intercept_
+
     def _get_fit_data(self):
         if getattr(self, "X", None) is not None:
             return to_numpy(self.X)

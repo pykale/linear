@@ -236,11 +236,13 @@ class CoIRLS(BaseDomainAdaptationEstimator):
         manifold_metric="cosine",
         class_weight=None,
         covariate_encoder=None,
+        fit_intercept=False,
         **kwargs,
     ):
         """Covariate Independence Regularised Least Square
 
-        A constant feature is appended to the input data, so the decision function has a bias term.
+        The decision function has no bias term by default. Center the input data when using a linear kernel, or set
+        ``fit_intercept=True``.
 
         Parameters
         ----------
@@ -266,6 +268,8 @@ class CoIRLS(BaseDomainAdaptationEstimator):
             metrics. By default 'cosine'.
         class_weight : [type], optional
             [description], by default None
+        fit_intercept : bool, optional
+            whether to fit a bias term, which is not penalized, by default False
         **kwargs:
             kernel param
         """
@@ -282,13 +286,9 @@ class CoIRLS(BaseDomainAdaptationEstimator):
         self.knn_mode = knn_mode
         self.class_weight = class_weight
         self.covariate_encoder = covariate_encoder
+        self.fit_intercept = fit_intercept
         self._lb = LabelBinarizer(pos_label=1, neg_label=-1)
         self.kwargs = kwargs
-
-    @staticmethod
-    def _add_bias(X):
-        X = to_numpy(X)
-        return np.hstack((X, np.ones((X.shape[0], 1))))
 
     def fit(self, X, y, covariates=None):
         """Fit the model according to the given training data.
@@ -307,9 +307,8 @@ class CoIRLS(BaseDomainAdaptationEstimator):
         self
             [description]
         """
-        X = to_numpy(X)
-        _, y, covariates, x_kernel_matrix, unit_matrix, _, n = self._prepare_kernel_fit_data(
-            self._add_bias(X), y, covariates, kernel=self.kernel, **self.kwargs
+        X, y, covariates, x_kernel_matrix, unit_matrix, _, n = self._prepare_kernel_fit_data(
+            X, y, covariates, kernel=self.kernel, **self.kwargs
         )
         covariates = _fit_model_covariates(self, covariates, n)
         # X, D = cat_data(Xl, Dl, Xu, Du)
@@ -319,8 +318,7 @@ class CoIRLS(BaseDomainAdaptationEstimator):
         else:
             covariate_hsic_matrix = np.zeros((n, n))
 
-        J = np.zeros((n, n))
-        J[:nl, :nl] = np.eye(nl)
+        J = self._labeled_loss_matrix(n, nl, self.fit_intercept)
 
         if self.mu != 0:
             lap_mat = lap_norm(X, n_neighbors=self.k, mode=self.knn_mode, metric=self.manifold_metric)
@@ -335,7 +333,7 @@ class CoIRLS(BaseDomainAdaptationEstimator):
             )
 
         y_ = self._lb.fit_transform(y)
-        self.coef_ = self._solve_semi_ls(Q_, y_)
+        self.coef_, self.intercept_ = self._fit_semi_ls(Q_, x_kernel_matrix, y_, self.fit_intercept)
 
         self.X = X
         self.y = y
@@ -356,10 +354,9 @@ class CoIRLS(BaseDomainAdaptationEstimator):
             decision scores, shape (n_samples,) for binary classification,
             (n_samples, n_classes) for multi-class cases
         """
-        x_kernel_matrix = pairwise_kernels(
-            self._add_bias(X), self._add_bias(self.X), metric=self.kernel, filter_params=True, **self.kwargs
-        )
-        return np.dot(x_kernel_matrix, self.coef_)
+        x_np = to_numpy(X)
+        x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
+        return np.dot(x_kernel_matrix, self.coef_) + self.intercept_
 
     def predict(self, X):
         """Perform classification on samples in X.

@@ -83,11 +83,11 @@ the other three as sources. The best result in each column is in bold. The selec
 | GFK | 88.5 | 79.6 | 94.3 | 91.9 | 88.6 | 0.8 |
 | MIDA | 91.2 | 83.2 | 94.9 | 89.8 | 89.8 | 24.8 |
 | LapSVM | 90.3 | 80.9 | 93.6 | 84.7 | 87.4 | 19.4 |
-| LapRLS | 91.3 | 85.1 | 95.5 | 93.9 | **91.5** | 13.2 |
+| LapRLS | 91.3 | **85.1** | 95.5 | 93.9 | 91.5 | 13.2 |
 | ARSVM | 90.9 | 81.3 | 93.0 | 91.5 | 89.2 | 13.8 |
 | ARRLS | 91.4 | 84.5 | 94.9 | 94.9 | 91.4 | 2.6 |
 | CoIRSVM | 90.8 | 81.7 | 93.6 | 91.9 | 89.5 | 15.6 |
-| CoIRLS | 91.3 | **85.3** | 94.9 | 93.2 | 91.2 | 6.4 |
+| CoIRLS | **92.0** | **85.1** | 95.5 | 93.9 | **91.6** | 4.2 |
 
 The runtime is for one fit on all sources with one thread, while eight fits ran in parallel. The methods were not all run
 together, so only compare the runtimes roughly.

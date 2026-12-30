@@ -92,8 +92,8 @@ def _coral(task, cfg):
 
 
 def _gfk(task, cfg):
-    # The subspace dimension is limited by the number of samples in the target domain
-    n_components = min(cfg.MODEL.N_COMPONENTS, len(task.xt) - 1)
+    # GFK limits the subspace dimension by the number of features and the number of samples in each domain
+    n_components = min(cfg.MODEL.N_COMPONENTS, task.x.shape[1], len(task.xs) - 1, len(task.xt) - 1)
     return GFK(n_components=n_components).fit_transform(task.x, covariates=task.is_target, target_covariate=1)
 
 

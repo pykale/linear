@@ -107,6 +107,12 @@ def _with_pseudo_labels(transformer, task, cfg):
 
     Without target labels these methods only align the marginal distributions, not the class-conditional ones.
     """
+    if cfg.MODEL.PSEUDO_LABEL_ROUNDS < 1:
+        raise ValueError(
+            "JDA and BDA need at least one round of target pseudo-labeling, "
+            f"but `MODEL.PSEUDO_LABEL_ROUNDS` is {cfg.MODEL.PSEUDO_LABEL_ROUNDS}."
+        )
+
     yt_pseudo = _pseudo_label(task.x, task.ys, cfg)
     for _ in range(cfg.MODEL.PSEUDO_LABEL_ROUNDS):
         y = np.concatenate((task.ys, yt_pseudo))

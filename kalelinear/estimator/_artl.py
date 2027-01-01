@@ -56,7 +56,10 @@ def _init_artl(estimator, Xs, ys, X_target=None, y_target=None, **kwargs):
         X = np.concatenate([Xs, X_target], axis=0)
         ns = Xs.shape[0]
         nt = X_target.shape[0]
-        M = mmd_coef(ns, nt, ys, y_target, kind="joint")
+        # Class-conditional alignment needs target labels. Without them, only the marginal distributions are aligned.
+        M = mmd_coef(ns, nt, ys, y_target, kind="marginal" if y_target is None else "joint")
+        # The coefficients shrink with the number of samples. Normalize them so that the effect of ``lambda_`` does not.
+        M = M / np.linalg.norm(M)
     else:
         X = Xs.copy()
         M = np.zeros((X.shape[0], X.shape[0]))
@@ -122,7 +125,8 @@ class ARSVM(BaseDomainAdaptationEstimator):
         kernel : str, optional
             'rbf' | 'linear' | 'poly' , by default 'linear'
         lambda_ : float, optional
-            MMD regulisation param, by default 1.0
+            MMD regulisation param, by default 1.0. The MMD coefficient matrix is
+            normalized to unit Frobenius norm.
         gamma_ : float, optional
             manifold regulisation param, by default 0.0
         k_neighbors : int, optional
@@ -196,7 +200,7 @@ class ARSVM(BaseDomainAdaptationEstimator):
         else:
             Q_ = unit_matrix + multi_dot([(self.lambda_ * M), x_kernel_matrix])
 
-        self.coef_, self.support_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
+        self.coef_, self.support_, self.intercept_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
         # if self._lb.y_type_ == 'binary':
         #     self.support_vectors_ = X[:nl, :][self.support_]
         #     self.n_support_ = self.support_vectors_.shape[0]
@@ -231,8 +235,7 @@ class ARSVM(BaseDomainAdaptationEstimator):
         # x_fit = self.X
         x_np = to_numpy(X)
         x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
-        scores = np.dot(x_kernel_matrix, self.coef_)
-        return scores  # +self.intercept_
+        return np.dot(x_kernel_matrix, self.coef_) + self.intercept_
 
     def predict(self, X):
         """Perform classification on samples in X.
@@ -284,16 +287,21 @@ class ARRLS(BaseDomainAdaptationEstimator):
         k_neighbors=5,
         manifold_metric="cosine",
         knn_mode="distance",
+        fit_intercept=False,
         **kwargs,
     ):
         """Adaptation Regularised Least Square
+
+        The decision function has no bias term by default. Center the input data when using a linear kernel, or set
+        ``fit_intercept=True``.
 
         Parameters
         ----------
         kernel : str, optional
             'rbf' | 'linear' | 'poly', by default 'linear'
         lambda_ : float, optional
-            MMD regularisation param, by default 1.0
+            MMD regularisation param, by default 1.0. The MMD coefficient matrix is
+            normalized to unit Frobenius norm.
         gamma_ : float, optional
             manifold regularisation param, by default 0.0
         sigma_ : float, optional
@@ -310,6 +318,8 @@ class ARRLS(BaseDomainAdaptationEstimator):
             returned matrix: 'connectivity' will return the connectivity
             matrix with ones and zeros, and 'distance' will return the
             distances between neighbors according to the given metric.
+        fit_intercept : bool, optional
+            whether to fit a bias term, which is not penalized, by default False
         kwargs:
             kernel param
         """
@@ -322,6 +332,7 @@ class ARRLS(BaseDomainAdaptationEstimator):
         # self.coef_ = None
         self.knn_mode = knn_mode
         self.manifold_metric = manifold_metric
+        self.fit_intercept = fit_intercept
         self._lb = LabelBinarizer(pos_label=1, neg_label=-1)
 
     def fit(self, X, y, covariates=None, target_covariate=None, unlabeled_value=None):
@@ -356,8 +367,7 @@ class ARRLS(BaseDomainAdaptationEstimator):
         )
         n = x_kernel_matrix.shape[0]
         nl = y.shape[0]
-        J = np.zeros((n, n))
-        J[:nl, :nl] = np.eye(nl)
+        J = self._labeled_loss_matrix(n, nl, self.fit_intercept)
 
         if self.gamma_ != 0:
             lap_mat = lap_norm(X, n_neighbors=self.k_neighbors, metric=self.manifold_metric, mode=self.knn_mode)
@@ -366,7 +376,7 @@ class ARRLS(BaseDomainAdaptationEstimator):
             Q_ = np.dot((J + self.lambda_ * M), x_kernel_matrix) + self.sigma_ * unit_matrix
 
         y_ = self._lb.fit_transform(y)
-        self.coef_ = self._solve_semi_ls(Q_, y_)
+        self.coef_, self.intercept_ = self._fit_semi_ls(Q_, x_kernel_matrix, y_, self.fit_intercept)
 
         self.X = X
         self.y = y
@@ -403,8 +413,7 @@ class ARRLS(BaseDomainAdaptationEstimator):
         """
         x_np = to_numpy(X)
         x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
-        scores = np.dot(x_kernel_matrix, self.coef_)
-        return scores
+        return np.dot(x_kernel_matrix, self.coef_) + self.intercept_
 
     def fit_predict(self, X, y, covariates=None, target_covariate=None, unlabeled_value=None):
         """Fit the model according to the given training data and then perform

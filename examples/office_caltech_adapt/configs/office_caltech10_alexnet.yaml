@@ -1,0 +1,4 @@
+FEATURES:
+  NETWORK: "alexnet"
+OUTPUT:
+  OUT_DIR: "./outputs/alexnet"

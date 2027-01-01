@@ -83,15 +83,15 @@ class LapSVM(BaseKaleEstimator):
         """
         X = to_numpy(X)
         y = to_numpy(y)
-        x_kernel_matrix, unit_matrix, centering_matrix, n = base_init(X, kernel=self.kernel, **self.kwargs)
+        x_kernel_matrix, unit_matrix, _, n = base_init(X, kernel=self.kernel, **self.kwargs)
         if self.gamma_ == 0:
-            Q_ = centering_matrix
+            Q_ = unit_matrix
         else:
             lap_mat = lap_norm(X, n_neighbors=self.k_neighbors, mode=self.knn_mode)
-            Q_ = centering_matrix + self.gamma_ * np.dot(lap_mat, x_kernel_matrix)
+            Q_ = unit_matrix + self.gamma_ * np.dot(lap_mat, x_kernel_matrix)
 
         y_ = self._lb.fit_transform(y)
-        self.coef_, self.support_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
+        self.coef_, self.support_, self.intercept_ = self._solve_semi_dual(x_kernel_matrix, y_, Q_, self.C, self.solver)
         # if self._lb.y_type_ == 'binary':
         #     self.support_vectors_ = X[:nl, :][self.support_]
         #     self.n_support_ = self.support_vectors_.shape[0]
@@ -126,8 +126,7 @@ class LapSVM(BaseKaleEstimator):
         # x_fit = self.X
         x_np = to_numpy(X)
         x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
-        scores = np.dot(x_kernel_matrix, self.coef_)
-        return scores  # +self.intercept_
+        return np.dot(x_kernel_matrix, self.coef_) + self.intercept_
 
     def predict(self, X):
         """Perform classification on samples in X.
@@ -174,9 +173,13 @@ class LapRLS(BaseKaleEstimator):
         k_neighbors=5,
         manifold_metric="cosine",
         knn_mode="distance",
+        fit_intercept=False,
         **kwargs,
     ):
         """Laplacian Regularized Least Squares
+
+        The decision function has no bias term by default. Center the input data when using a linear kernel, or set
+        ``fit_intercept=True``.
 
         Parameters
         ----------
@@ -198,6 +201,8 @@ class LapRLS(BaseKaleEstimator):
             returned matrix: ‘connectivity’ will return the connectivity
             matrix with ones and zeros, and ‘distance’ will return the
             distances between neighbors according to the given metric.
+        fit_intercept : bool, optional
+            whether to fit a bias term, which is not penalized, by default False
         kwargs:
             kernel params
         """
@@ -209,6 +214,7 @@ class LapRLS(BaseKaleEstimator):
         # self.coef_ = None
         self.knn_mode = knn_mode
         self.manifold_metric = manifold_metric
+        self.fit_intercept = fit_intercept
         self._lb = LabelBinarizer(pos_label=1, neg_label=-1)
 
     def fit(self, X, y):
@@ -229,19 +235,18 @@ class LapRLS(BaseKaleEstimator):
         X = to_numpy(X)
         y = to_numpy(y)
         nl = y.shape[0]
-        x_kernel_matrix, unit_matrix, centering_matrix, n = base_init(X, kernel=self.kernel, **self.kwargs)
+        x_kernel_matrix, unit_matrix, _, n = base_init(X, kernel=self.kernel, **self.kwargs)
 
-        J = np.zeros((n, n))
-        J[:nl, :nl] = np.eye(nl)
+        J = self._labeled_loss_matrix(n, nl, self.fit_intercept)
 
         if self.gamma_ != 0:
             lap_mat = lap_norm(X, n_neighbors=self.k_neighbors, metric=self.manifold_metric, mode=self.knn_mode)
             Q_ = np.dot((J + self.gamma_ * lap_mat), x_kernel_matrix) + self.sigma_ * unit_matrix
         else:
-            Q_ = np.dot(J, x_kernel_matrix) + self.sigma_ * centering_matrix
+            Q_ = np.dot(J, x_kernel_matrix) + self.sigma_ * unit_matrix
 
         y_ = self._lb.fit_transform(y)
-        self.coef_ = self._solve_semi_ls(Q_, y_)
+        self.coef_, self.intercept_ = self._fit_semi_ls(Q_, x_kernel_matrix, y_, self.fit_intercept)
 
         self.X = X
         self.y = y
@@ -280,8 +285,7 @@ class LapRLS(BaseKaleEstimator):
         """
         x_np = to_numpy(X)
         x_kernel_matrix = pairwise_kernels(x_np, self.X, metric=self.kernel, filter_params=True, **self.kwargs)
-        scores = np.dot(x_kernel_matrix, self.coef_)
-        return scores
+        return np.dot(x_kernel_matrix, self.coef_) + self.intercept_
 
     def fit_predict(self, X, y):
         """Fit the model according to the given training data and then perform

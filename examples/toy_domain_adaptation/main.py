@@ -69,7 +69,7 @@ def main():
     ).show()
 
     # domain adaptation
-    clf_ = CoIRLS(lambda_=1)
+    clf_ = CoIRLS(lambda_=1, fit_intercept=True)
     # encoding one-hot domain covariate matrix
     covariates = np.zeros(n_samples * 2)
     covariates[:n_samples] = 1

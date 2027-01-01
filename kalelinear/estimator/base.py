@@ -4,9 +4,9 @@ import numpy as np
 import osqp
 import scipy.sparse as sparse
 from cvxopt import matrix, solvers
-from numpy.linalg import inv, multi_dot
+from scipy.linalg import lu_factor, lu_solve
 from sklearn.base import BaseEstimator, ClassifierMixin
-from sklearn.exceptions import NotFittedError
+from sklearn.exceptions import ConvergenceWarning, NotFittedError
 from sklearn.metrics.pairwise import pairwise_kernels
 from sklearn.preprocessing import LabelBinarizer
 
@@ -41,103 +41,136 @@ class BaseKaleEstimator(BaseEstimator, ClassifierMixin):
 
     @classmethod
     def _solve_semi_dual(cls, x_kernel_matrix, y, obj_core, C, solver="osqp"):
+        """Solve the SVM dual of each column of ``y``, with labels in {-1, 1}.
+
+        The matrix factorizations do not depend on the labels, so they are computed once and shared by all classes.
+        """
         x_kernel_matrix = to_numpy(x_kernel_matrix)
         y = to_numpy(y)
         obj_core = to_numpy(obj_core)
-        if len(y.shape) == 1:
-            coef_, support_ = cls._semi_binary_dual(x_kernel_matrix, y, obj_core, C, solver)
-            support_ = [support_]
-        else:
-            coef_ = np.zeros((x_kernel_matrix.shape[1], y.shape[1]))
-            support_ = []
-            for i in range(y.shape[1]):
-                coef_i, support_i = cls._semi_binary_dual(x_kernel_matrix, y[:, i], obj_core, C, solver)
-                coef_[:, i] = coef_i
-                support_.append(support_i)
+        y_columns = y.reshape(y.shape[0], -1)
+        n_labeled = y.shape[0]
 
-        return coef_, support_
+        lu_piv = lu_factor(obj_core)
+        # Labeled block of ``x_kernel_matrix @ inv(obj_core)``
+        hessian = lu_solve(lu_piv, x_kernel_matrix[:n_labeled].T, trans=1)[:n_labeled].T
+        factor = cls._psd_factor(hessian)
+
+        dual_coef = np.zeros((x_kernel_matrix.shape[0], y_columns.shape[1]))
+        support_ = []
+        for i, y_i in enumerate(y_columns.T):
+            alpha = cls._quadprog(factor * y_i[:, None], y_i, C, solver)
+            dual_coef[:n_labeled, i] = y_i * alpha
+            support_.append(np.flatnonzero(alpha > 1e-8))
+
+        coef_ = lu_solve(lu_piv, dual_coef)
+        scores = x_kernel_matrix[:n_labeled] @ coef_
+        intercept_ = np.array([cls._svm_intercept(f_i, y_i) for f_i, y_i in zip(scores.T, y_columns.T)])
+        if y.ndim == 1:
+            return coef_.reshape(-1), support_, intercept_[0]
+        return coef_, support_, intercept_
+
+    @staticmethod
+    def _svm_intercept(scores, y):
+        """Return the ``b`` that minimizes the hinge loss ``sum(max(0, 1 - y * (scores + b)))``.
+
+        The loss is piecewise linear in ``b``, with a kink at ``y_i - scores_i`` for each sample. Its slope starts at
+        minus the number of positive samples and increases by one at each kink, so it is zero after ``n_positive`` kinks.
+        """
+        kinks = np.sort(y - scores)
+        n_positive = np.count_nonzero(y > 0)
+        return kinks[max(n_positive - 1, 0) : n_positive + 1].mean()
+
+    @staticmethod
+    def _psd_factor(matrix_):
+        """Return ``F`` such that ``F @ F.T`` is the projection of ``matrix_`` onto the PSD cone.
+
+        The semi-dual Hessian is only positive-semidefinite up to rounding (manifold/MMD terms such as ``L @ K`` are
+        not PSD in general), which makes convex QP solvers such as osqp fail on some datasets. ``F`` has one column per
+        positive eigenvalue, so it is thin for a linear kernel with fewer features than samples.
+        """
+        eigenvalues, eigenvectors = np.linalg.eigh(0.5 * (matrix_ + matrix_.T))
+        keep = eigenvalues > 1e-12 * max(eigenvalues[-1], 0)
+        return eigenvectors[:, keep] * np.sqrt(eigenvalues[keep])
 
     @classmethod
-    def _semi_binary_dual(cls, x_kernel_matrix, y, obj_core, C, solver="osqp"):
-        x_kernel_matrix = to_numpy(x_kernel_matrix)
-        y = to_numpy(y)
-        obj_core = to_numpy(obj_core)
-        n_labeled = y.shape[0]
-        n = x_kernel_matrix.shape[0]
-        J = np.zeros((n_labeled, n))
-        J[:n_labeled, :n_labeled] = np.eye(n_labeled)
-        obj_inv = inv(obj_core)
-        y_diag = np.diag(y.reshape(-1))
-        Q = multi_dot([y_diag, J, x_kernel_matrix, obj_inv, J.T, y_diag]).astype("float32")
-        alpha = cls._quadprog(Q, y, C, solver)
-        coef_ = multi_dot([obj_inv, J.T, y_diag, alpha])
-        support_ = np.flatnonzero(alpha > 1e-8)
-        return coef_, support_
-
-    @classmethod
-    def _quadprog(cls, P, y, C, solver="osqp"):
-        P = to_numpy(P)
-        y = to_numpy(y)
-        n_labeled = y.shape[0]
-        q = -1 * np.ones(n_labeled)
+    def _quadprog(cls, factor, y, C, solver="osqp"):
+        """Minimize ``0.5 * ||factor.T @ a||^2 - sum(a)`` subject to ``0 <= a <= C / n_labeled`` and ``y @ a = 0``."""
+        n_labeled, rank = factor.shape
         upper_bound = C / n_labeled
 
-        # The semi-dual Hessian is only positive-semidefinite up to rounding
-        # (manifold/MMD terms such as ``L @ K`` are not PSD in general), which
-        # makes convex QP solvers such as osqp fail on some datasets. Project
-        # ``P`` onto the PSD cone so the QP is always convex and solvable.
-        P = P.astype(np.float64)
-        P = 0.5 * (P + P.T)
-        eigenvalues, eigenvectors = np.linalg.eigh(P)
-        P = (eigenvectors * np.clip(eigenvalues, 0, None)) @ eigenvectors.T
-
         if solver == "cvxopt":
-            G = np.zeros((2 * n_labeled, n_labeled))
-            G[:n_labeled, :] = -1 * np.eye(n_labeled)
-            G[n_labeled:, :] = np.eye(n_labeled)
+            G = np.vstack((-np.eye(n_labeled), np.eye(n_labeled)))
             h = np.zeros((2 * n_labeled, 1))
             h[n_labeled:, :] = upper_bound
-
-            P = matrix(P.astype(np.float64))
-            q = matrix(q.reshape(-1, 1))
-            G = matrix(G)
-            h = matrix(h)
-            A = matrix(y.reshape(1, -1).astype(np.float64))
-            b = matrix(np.zeros(1).astype(np.float64))
-
             solvers.options["show_progress"] = False
-            sol = solvers.qp(P, q, G, h, A, b)
-            beta = np.array(sol["x"]).reshape(n_labeled)
-        elif solver == "osqp":
-            warnings.simplefilter("ignore", sparse.SparseEfficiencyWarning)
-            P_sparse = sparse.csc_matrix(P)
-            G = sparse.vstack([sparse.eye(n_labeled), y.reshape(1, -1)]).tocsc()
-            l_ = np.zeros(n_labeled + 1)
-            u = np.zeros(n_labeled + 1)
-            u[:n_labeled] = upper_bound
+            sol = solvers.qp(
+                matrix((factor @ factor.T).astype(np.float64)),
+                matrix(-np.ones((n_labeled, 1))),
+                matrix(G),
+                matrix(h),
+                matrix(y.reshape(1, -1).astype(np.float64)),
+                matrix(np.zeros(1)),
+            )
+            return np.array(sol["x"]).reshape(n_labeled)
+
+        if solver == "osqp":
+            # Solve for ``b = a / upper_bound``, which is in [0, 1], so that the solver tolerance does not depend on the
+            # number of samples.
+            constraints = sparse.vstack([sparse.eye(n_labeled), y.reshape(1, -1).astype(np.float64)], format="csc")
+            if rank <= n_labeled // 2:
+                # Low rank, e.g. a linear kernel with few features: the extra variable
+                # ``z = sqrt(upper_bound) * factor.T @ b`` avoids the dense n_labeled x n_labeled Hessian.
+                n_extra = rank
+                P = sparse.block_diag([sparse.csc_matrix((n_labeled, n_labeled)), sparse.eye(rank)], format="csc")
+                link = sparse.csc_matrix(np.sqrt(upper_bound) * factor.T)
+                constraints = sparse.bmat([[constraints, None], [link, -sparse.eye(rank)]], format="csc")
+            else:
+                n_extra = 0
+                P = sparse.csc_matrix(upper_bound * factor @ factor.T)
+            q = np.concatenate((-np.ones(n_labeled), np.zeros(n_extra)))
+            lower = np.zeros(n_labeled + 1 + n_extra)
+            upper = np.concatenate((np.ones(n_labeled), np.zeros(1 + n_extra)))
 
             prob = osqp.OSQP()
-            prob.setup(P_sparse, q, G, l_, u, verbose=False)
-            beta = prob.solve().x
-        else:
-            raise ValueError("Invalid QP solver")
+            prob.setup(P, q, constraints, lower, upper, verbose=False, eps_abs=1e-5, eps_rel=1e-5, max_iter=20000)
+            result = prob.solve()
+            if result.info.status != "solved":
+                warnings.warn(f"The osqp solver did not converge: {result.info.status}.", ConvergenceWarning)
+            return upper_bound * np.clip(result.x[:n_labeled], 0, 1)
 
-        return beta
+        raise ValueError("Invalid QP solver")
 
     @classmethod
     def _solve_semi_ls(cls, Q, y):
+        """Solve ``Q @ coef = y``, with zeros in place of the labels of unlabeled samples."""
         Q = to_numpy(Q)
         y = to_numpy(y)
-        n = Q.shape[0]
-        n_labeled = y.shape[0]
-        Q_inv = inv(Q)
-        if len(y.shape) == 1:
-            y_ = np.zeros(n)
-            y_[:n_labeled] = y
-        else:
-            y_ = np.zeros((n, y.shape[1]))
-            y_[:n_labeled, :] = y
-        return np.dot(Q_inv, y_)
+        y_ = np.zeros((Q.shape[0], *y.shape[1:]))
+        y_[: y.shape[0]] = y
+        return np.linalg.solve(Q, y_)
+
+    @staticmethod
+    def _labeled_loss_matrix(n_samples, n_labeled, fit_intercept=False):
+        """Return ``J`` such that the squared loss on the labeled samples is ``(y - f).T @ J @ (y - f)``.
+
+        With an intercept, ``J`` also subtracts the mean over the labeled samples, which eliminates the intercept.
+        """
+        J = np.zeros((n_samples, n_samples))
+        J[:n_labeled, :n_labeled] = np.eye(n_labeled)
+        if fit_intercept:
+            J[:n_labeled, :n_labeled] -= 1 / n_labeled
+        return J
+
+    @classmethod
+    def _fit_semi_ls(cls, Q, x_kernel_matrix, y, fit_intercept=False):
+        """Return the coefficients and the intercept, where ``Q`` is built with ``_labeled_loss_matrix``."""
+        if not fit_intercept:
+            return cls._solve_semi_ls(Q, y), 0.0
+        coef_ = cls._solve_semi_ls(Q, y - y.mean(axis=0))
+        # The intercept is not penalized, so the residuals of the labeled samples have zero mean
+        intercept_ = (y - x_kernel_matrix[: y.shape[0]] @ coef_).mean(axis=0)
+        return coef_, intercept_
 
     def _get_fit_data(self):
         if getattr(self, "X", None) is not None:

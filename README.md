@@ -110,12 +110,9 @@ from kalelinear.estimator import ARRLS, ARSVM, CoIRLS, CoIRSVM, GSDA, LapRLS, La
 Worked examples for the main transformers and estimators are collected in
 [Tutorials](TUTORIALS.md):
 
-- Learn a domain-invariant embedding with TCA
-- Align source and target features with CORAL
-- Use MIDA with categorical covariates
+- Compare the domain adaptation methods on toy data
+- Compare the domain adaptation methods on real images (Office-Caltech10)
 - Extract common and individual features across groups with CIFE or AJIVE
-- Train a domain adaptation classifier (ARSVM, ARRLS)
-- Train a manifold-regularized classifier (LapSVM, LapRLS)
 
 # References
 

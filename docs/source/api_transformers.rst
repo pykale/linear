@@ -6,6 +6,8 @@ Transformers
 The transformer classes are also available through the PyKale-compatible alias
 :mod:`kalelinear.embed`.
 
+.. include:: toy_example.inc
+
 .. autoclass:: MPCA
    :members:
    :undoc-members:

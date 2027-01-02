@@ -6,6 +6,8 @@ Estimators
 The estimator classes are also available through the PyKale-compatible alias
 :mod:`kalelinear.predict`.
 
+.. include:: toy_example.inc
+
 .. autoclass:: LapSVM
    :members:
    :undoc-members:
